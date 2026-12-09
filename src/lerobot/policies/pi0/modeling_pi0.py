@@ -485,6 +485,15 @@ class PI0Pytorch(nn.Module):  # see openpi `PI0Pytorch`
     def sample_noise(self, shape, device):
         return sample_noise(shape, device)
 
+    def sample_action_noise(
+        self, batch_size: int, device: torch.device, *, generator: torch.Generator | None = None
+    ) -> Tensor:
+        """Draw noise for a batch of padded action chunks."""
+        shape = (batch_size, self.config.chunk_size, self.config.max_action_dim)
+        if generator is None:
+            return self.sample_noise(shape, device)
+        return torch.randn(shape, device=generator.device, dtype=torch.float32, generator=generator).to(device)
+
     def sample_time(self, bsize, device):
         return sample_time_beta(
             bsize,
@@ -688,19 +697,10 @@ class PI0Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         if num_steps is None:
             num_steps = self.config.num_inference_steps
 
-        bsize = state.shape[0]
-        device = state.device
-
         if noise is None:
-            # Sample noise with padded dimension as expected by action_in_proj
-            actions_shape = (
-                bsize,
-                self.config.chunk_size,
-                self.config.max_action_dim,
-            )  # Use config max_action_dim for internal processing
-            noise = self.sample_noise(actions_shape, device)
+            noise = self.sample_action_noise(state.shape[0], state.device)
         else:
-            noise = noise.to(device=device, dtype=torch.float32)
+            noise = noise.to(device=state.device, dtype=torch.float32)
 
         prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
             images, img_masks, lang_tokens, lang_masks
@@ -1146,6 +1146,22 @@ class PI0Policy(PreTrainedPolicy):
         actions = actions[:, :, :original_action_dim]
 
         return actions
+
+    def predict_action_chunk_deterministic(
+        self,
+        batch: dict[str, Tensor],
+        *,
+        generator: torch.Generator,
+        **kwargs: Unpack[RTCActionSelectKwargs],
+    ) -> Tensor:
+        """Predict with replayable initial noise in the caller's gradient mode.
+
+        Draw from a clone of the generator's current state. Reusing that state
+        gives the same initial noise for batches with the same shape.
+        """
+        state = batch[OBS_STATE]
+        noise = self.model.sample_action_noise(state.shape[0], state.device, generator=generator.clone_state())
+        return self.predict_action_chunk_(batch, noise=noise, **kwargs)
 
     def forward(self, batch: dict[str, Tensor], reduction: str = "mean") -> tuple[Tensor, dict]:
         """Run the batch through the model and compute the loss for training.
