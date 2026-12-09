@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, Any, Unpack
+from typing import TYPE_CHECKING, Any, Literal, Unpack, overload
 
 import torch
 from torch import Tensor
@@ -228,6 +228,7 @@ class FineARTVLAPytorch(PI05Pytorch):  # see openpi `PI0Pytorch`
         suffix_out = suffix_out.to(dtype=torch.float32)
         return self.action_out_proj(suffix_out)
 
+    @torch.no_grad()
     def sample_actions(
         self,
         images,
@@ -237,7 +238,38 @@ class FineARTVLAPytorch(PI05Pytorch):  # see openpi `PI0Pytorch`
         noise=None,
         num_steps=None,
         lang_causal_marks=None,
-        **kwargs,
+        *,
+        states: Tensor | None = None,
+        state_masks: Tensor | None = None,
+        **kwargs: Unpack[RTCActionSelectKwargs],
+    ) -> Tensor:
+        """Sample an inference action chunk, with optional causal marks on the language prefix."""
+        return self.sample_actions_(
+            images,
+            img_masks,
+            tokens,
+            masks,
+            states=states,
+            state_masks=state_masks,
+            noise=noise,
+            num_steps=num_steps,
+            lang_causal_marks=lang_causal_marks,
+            **kwargs,
+        )
+
+    def sample_actions_(
+        self,
+        images: list[Tensor],
+        img_masks: list[Tensor],
+        tokens: Tensor,
+        masks: Tensor,
+        states: Tensor | None = None,
+        state_masks: Tensor | None = None,
+        noise: Tensor | None = None,
+        num_steps: int | None = None,
+        *,
+        lang_causal_marks: Tensor | None = None,
+        **kwargs: Unpack[RTCActionSelectKwargs],
     ) -> Tensor:
         """Sample actions, optionally marking trailing language positions causal.
 
@@ -247,8 +279,16 @@ class FineARTVLAPytorch(PI05Pytorch):  # see openpi `PI0Pytorch`
         """
         self._lang_causal_marks = lang_causal_marks
         try:
-            return super().sample_actions(
-                images, img_masks, tokens, masks, noise=noise, num_steps=num_steps, **kwargs
+            return super().sample_actions_(
+                images,
+                img_masks,
+                tokens,
+                masks,
+                states=states,
+                state_masks=state_masks,
+                noise=noise,
+                num_steps=num_steps,
+                **kwargs,
             )
         finally:
             self._lang_causal_marks = None
@@ -777,12 +817,36 @@ class FineARTVLAPolicy(PI05Policy):
                 persistent=False,
             )
 
+    @overload
     def forward(
         self,
         batch: dict[str, Tensor],
         reduction: str = "mean",
-    ) -> tuple[Tensor, dict]:
-        """Compute the enabled flow, text and FAST training losses."""
+        *,
+        return_loss_terms: Literal[False] = False,
+    ) -> tuple[Tensor, dict]: ...
+
+    @overload
+    def forward(
+        self,
+        batch: dict[str, Tensor],
+        reduction: str = "mean",
+        *,
+        return_loss_terms: Literal[True],
+    ) -> tuple[Tensor, dict, dict[str, tuple[Tensor, float]]]: ...
+
+    def forward(
+        self,
+        batch: dict[str, Tensor],
+        reduction: str = "mean",
+        *,
+        return_loss_terms: bool = False,
+    ) -> tuple[Tensor, dict] | tuple[Tensor, dict, dict[str, tuple[Tensor, float]]]:
+        """Compute the enabled flow, text and FAST training losses.
+
+        With ``return_loss_terms``, also return each active term as ``(loss, weight)``
+        before detaching or applying the weight. The terms use the requested reduction.
+        """
         if reduction not in {"mean", "none"}:
             raise ValueError(f"Unsupported loss reduction: {reduction!r}")
         text_labels = batch.get("text_labels")
@@ -794,15 +858,15 @@ class FineARTVLAPolicy(PI05Policy):
             and predict_actions_t is None
             and not getattr(self.config, "enable_fast_action_loss", False)
         ):
-            return super().forward(batch, reduction=reduction)
+            total, metrics = super().forward(batch, reduction=reduction)
+            if return_loss_terms:
+                return total, metrics, {"flow_loss": (total, 1.0)}
+            return total, metrics
 
         # Compute the host-side action-routing decision once for both flow and FAST.
         predict_any = predict_actions_t is None or bool(predict_actions_t.any().item())
         run_flow = self.config.flow_loss_weight > 0 and predict_any
         run_text = self.config.text_loss_weight > 0 and text_labels is not None
-
-        loss_dict: dict[str, Any] = {}
-        total: Tensor | None = None
 
         # Decide which losses fire this step.
         run_fast = (
@@ -831,6 +895,7 @@ class FineARTVLAPolicy(PI05Policy):
                 )
 
         # Flow uses one fused prefix/suffix pass; text-only batches skip the suffix.
+        flow_loss = text_loss = fast_loss = None
         if run_flow:
             flow_loss, text_loss, fast_loss = self._compute_all_losses_fused(
                 batch,
@@ -841,14 +906,6 @@ class FineARTVLAPolicy(PI05Policy):
                 predict_actions_t=predict_actions_t,
                 reduction=reduction,
             )
-            loss_dict["flow_loss"] = flow_loss.detach().mean()
-            total = self.config.flow_loss_weight * flow_loss
-            if text_loss is not None:
-                loss_dict["text_loss"] = text_loss.detach().mean()
-                total = total + self.config.text_loss_weight * text_loss
-            if fast_loss is not None:
-                loss_dict["fast_action_loss"] = fast_loss.detach().mean()
-                total = total + self.config.fast_action_loss_weight * fast_loss
         elif run_text or run_fast:
             text_loss, fast_loss = self._compute_text_and_fast_loss(
                 batch,
@@ -859,16 +916,17 @@ class FineARTVLAPolicy(PI05Policy):
                 predict_actions_t=predict_actions_t,
                 reduction=reduction,
             )
-            if text_loss is not None:
-                loss_dict["text_loss"] = text_loss.detach().mean()
-                weighted = self.config.text_loss_weight * text_loss
-                total = weighted if total is None else total + weighted
-            if fast_loss is not None:
-                loss_dict["fast_action_loss"] = fast_loss.detach().mean()
-                weighted = self.config.fast_action_loss_weight * fast_loss
-                total = weighted if total is None else total + weighted
 
-        if total is None:
+        terms = {
+            name: (loss, weight)
+            for name, loss, weight in (
+                ("flow_loss", flow_loss, self.config.flow_loss_weight),
+                ("text_loss", text_loss, self.config.text_loss_weight),
+                ("fast_action_loss", fast_loss, self.config.fast_action_loss_weight),
+            )
+            if loss is not None
+        }
+        if not terms:
             # Both flow and text disabled — make this an obvious bug
             # rather than a silent zero loss.
             raise RuntimeError(
@@ -877,11 +935,16 @@ class FineARTVLAPolicy(PI05Policy):
                 "nothing to train."
             )
 
-        # The shared MetricsTracker accepts Python scalars, not detached tensors.
-        # Transfer the small metric vector once so flow/text losses are not dropped.
-        loss_dict["loss"] = total.detach().mean()
-        values = torch.stack(list(loss_dict.values())).tolist()
-        return total, dict(zip(loss_dict, values, strict=True))
+        weighted = [weight * loss for loss, weight in terms.values()]
+        total = sum(weighted[1:], weighted[0])
+
+        # The shared MetricsTracker accepts Python scalars, so transfer the metric vector once.
+        values = [loss.detach().mean() for loss, _ in terms.values()]
+        values.append(total.detach().mean())
+        metrics = dict(zip((*terms, "loss"), torch.stack(values).tolist(), strict=True))
+        if return_loss_terms:
+            return total, metrics, terms
+        return total, metrics
 
     def _embed_supervised_prefix(
         self,
@@ -1597,34 +1660,23 @@ class FineARTVLAPolicy(PI05Policy):
             group.update(backend)
         return groups
 
-    @torch.no_grad()
-    def predict_action_chunk(
+    def predict_action_chunk_(
         self,
         batch: dict[str, Tensor],
         *,
         noise: Tensor | None = None,
         **kwargs: Unpack[RTCActionSelectKwargs],
     ) -> Tensor:
+        """Predict actions in the caller's gradient mode with optional generated-subtask marks."""
         marks = batch.get(OBS_LANGUAGE_CAUSAL_MARKS)
         if marks is None:
-            return super().predict_action_chunk(batch, noise=noise, **kwargs)
-        return self._predict_action_chunk_with_marks(batch, marks, noise=noise, **kwargs)
+            return super().predict_action_chunk_(batch, noise=noise, **kwargs)
 
-    @torch.no_grad()
-    def _predict_action_chunk_with_marks(
-        self,
-        batch: dict[str, Tensor],
-        marks: Tensor,
-        *,
-        noise: Tensor | None = None,
-        **kwargs: Unpack[RTCActionSelectKwargs],
-    ) -> Tensor:
-        """Base ``predict_action_chunk`` plus causal marks on the generated-subtask span."""
         self.eval()
         images, img_masks = self._preprocess_images(batch)
         tokens = batch[OBS_LANGUAGE_TOKENS]
         masks = batch[OBS_LANGUAGE_ATTENTION_MASK]
-        actions = self.model.sample_actions(
+        actions = self.model.sample_actions_(
             images, img_masks, tokens, masks, lang_causal_marks=marks, noise=noise, **kwargs
         )
         if self.config.output_features is None:

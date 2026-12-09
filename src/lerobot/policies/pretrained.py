@@ -538,6 +538,15 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
         raise NotImplementedError
 
     @abc.abstractmethod
+    def predict_action_chunk_(
+        self, batch: dict[str, Tensor], **kwargs: Unpack[ActionSelectKwargs]
+    ) -> Tensor | PolicyOutput:
+        """
+        The predict_action_chunk method with grad.
+        """
+        raise NotImplementedError
+
+    @abc.abstractmethod
     def select_action(
         self, batch: dict[str, Tensor], **kwargs: Unpack[ActionSelectKwargs]
     ) -> Tensor | PolicyOutput:

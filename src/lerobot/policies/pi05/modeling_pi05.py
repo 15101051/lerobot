@@ -683,7 +683,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
 
         # Compile model if requested
         if config.compile_model:
-            self.sample_actions = torch.compile(self.sample_actions, mode=config.compile_mode)
+            self.sample_actions_ = torch.compile(self.sample_actions_, mode=config.compile_mode)
             # Also compile the main forward pass used during training
             self.forward = torch.compile(self.forward, mode=config.compile_mode)  # type: ignore[method-assign]
 
@@ -944,6 +944,31 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         **kwargs: Unpack[RTCActionSelectKwargs],
     ) -> Tensor:
         """Do a full inference forward and compute the action."""
+        return self.sample_actions_(
+            images,
+            img_masks,
+            tokens,
+            masks,
+            states=states,
+            state_masks=state_masks,
+            noise=noise,
+            num_steps=num_steps,
+            **kwargs,
+        )
+
+    def sample_actions_(
+        self,
+        images: list[Tensor],
+        img_masks: list[Tensor],
+        tokens: Tensor,
+        masks: Tensor,
+        states: Tensor | None = None,
+        state_masks: Tensor | None = None,
+        noise: Tensor | None = None,
+        num_steps: int | None = None,
+        **kwargs: Unpack[RTCActionSelectKwargs],
+    ) -> Tensor:
+        """Sample an action chunk in the caller's gradient mode."""
         if num_steps is None:
             num_steps = self.config.num_inference_steps
 
@@ -1468,14 +1493,18 @@ class PI05Policy(PreTrainedPolicy):
                     "MEM inference batch size changed without policy.reset(); "
                     f"expected {self._memory_batch_size}, got {batch_size}"
                 )
+            snapshot = value.detach().clone()
             if not queue:
                 # Queue entries are snapshots that are never mutated in place, so the
                 # pre-episode fill can share one clone instead of `maxlen` copies.
-                queue.extend([value.clone()] * queue.maxlen)
+                queue.extend([snapshot] * queue.maxlen)
             else:
-                queue.append(value.clone())
+                queue.append(snapshot)
+            # Keep the current observation differentiable without retaining graphs across calls.
+            history = list(queue)
+            history[-1] = value
             result[key], result[f"{key}_is_pad"] = sample_observation_history(
-                list(queue),
+                history,
                 num_frames=self.config.memory_frames,
                 stride=self.config.memory_stride,
                 steps_seen=self._memory_steps_seen + 1,
@@ -1520,6 +1549,16 @@ class PI05Policy(PreTrainedPolicy):
         `noise` is the starting sample of the denoising loop, shaped
         (batch_size, chunk_size, max_action_dim). When it is None, fresh noise is drawn.
         """
+        return self.predict_action_chunk_(batch, noise=noise, **kwargs)
+
+    def predict_action_chunk_(
+        self,
+        batch: dict[str, Tensor],
+        *,
+        noise: Tensor | None = None,
+        **kwargs: Unpack[RTCActionSelectKwargs],
+    ) -> Tensor:
+        """Predict an action chunk in the caller's gradient mode."""
         self.eval()
 
         # Direct chunk callers provide single observations. ``select_action``
@@ -1538,7 +1577,7 @@ class PI05Policy(PreTrainedPolicy):
         tokens, masks = batch[f"{OBS_LANGUAGE_TOKENS}"], batch[f"{OBS_LANGUAGE_ATTENTION_MASK}"]
 
         # Sample actions using the model (pass through RTC kwargs, no separate state needed for PI05)
-        actions = self.model.sample_actions(
+        actions = self.model.sample_actions_(
             images, img_masks, tokens, masks, states=states, state_masks=state_masks, noise=noise, **kwargs
         )
 

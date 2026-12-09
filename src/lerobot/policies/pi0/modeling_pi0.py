@@ -451,7 +451,7 @@ class PI0Pytorch(nn.Module):  # see openpi `PI0Pytorch`
 
         # Compile model if requested
         if config.compile_model:
-            self.sample_actions = torch.compile(self.sample_actions, mode=config.compile_mode)
+            self.sample_actions_ = torch.compile(self.sample_actions_, mode=config.compile_mode)
             # Also compile the main forward pass used during training
             self.forward = torch.compile(self.forward, mode=config.compile_mode)  # type: ignore[method-assign]
 
@@ -661,6 +661,20 @@ class PI0Pytorch(nn.Module):  # see openpi `PI0Pytorch`
     @torch.no_grad()  # see openpi `sample_actions` (slightly adapted)
     def sample_actions(
         self,
+        images: list[Tensor],
+        img_masks: list[Tensor],
+        lang_tokens: Tensor,
+        lang_masks: Tensor,
+        state: Tensor,
+        noise: Tensor | None = None,
+        num_steps: int | None = None,
+        **kwargs: Unpack[RTCActionSelectKwargs],
+    ) -> Tensor:
+        """Do a full inference forward and compute the action."""
+        return self.sample_actions_(images, img_masks, lang_tokens, lang_masks, state, noise=noise, num_steps=num_steps, **kwargs)
+
+    def sample_actions_(
+        self,
         images,
         img_masks,
         lang_tokens,
@@ -670,7 +684,7 @@ class PI0Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         num_steps=None,
         **kwargs: Unpack[RTCActionSelectKwargs],
     ) -> Tensor:
-        """Do a full inference forward and compute the action."""
+        """Sample an action chunk in the caller's gradient mode."""
         if num_steps is None:
             num_steps = self.config.num_inference_steps
 
@@ -1103,6 +1117,16 @@ class PI0Policy(PreTrainedPolicy):
         `noise` is the starting sample of the denoising loop, shaped
         (batch_size, chunk_size, max_action_dim). When it is None, fresh noise is drawn.
         """
+        return self.predict_action_chunk_(batch, noise=noise, **kwargs)
+
+    def predict_action_chunk_(
+        self,
+        batch: dict[str, Tensor],
+        *,
+        noise: Tensor | None = None,
+        **kwargs: Unpack[RTCActionSelectKwargs],
+    ) -> Tensor:
+        """Predict an action chunk in the caller's gradient mode."""
         self.eval()
 
         # Prepare inputs
@@ -1111,7 +1135,7 @@ class PI0Policy(PreTrainedPolicy):
         state = self.prepare_state(batch)
 
         # Sample actions using the model (pass through RTC kwargs)
-        actions = self.model.sample_actions(
+        actions = self.model.sample_actions_(
             images, img_masks, lang_tokens, lang_masks, state, noise=noise, **kwargs
         )
 
